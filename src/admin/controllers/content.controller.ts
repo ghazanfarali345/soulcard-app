@@ -1,9 +1,20 @@
-import { Controller, Get, Put, Post, Body, Param } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Put,
+  Post,
+  Body,
+  Param,
+  UseGuards,
+} from '@nestjs/common';
 import { ContentService } from '../services/content.service';
 import { ApiTags, ApiOperation, ApiResponse, ApiBody } from '@nestjs/swagger';
+import { JwtGuard } from '../../auth/guards/jwt.guard';
+import { AdminGuard } from '../../auth/guards/admin.guard';
 
 @ApiTags('Admin - Content')
 @Controller('admin/content')
+@UseGuards(JwtGuard, AdminGuard)
 export class ContentController {
   constructor(private readonly contentService: ContentService) {}
 

@@ -29,6 +29,8 @@ import {
   LoginDto,
   SignupDto,
   ForgotPasswordDto,
+  VerifyResetOtpDto,
+  ResetPasswordDto,
   EditProfileDto,
   ChangePasswordDto,
   DeleteAccountDto,
@@ -226,28 +228,91 @@ export class AuthController {
    */
   @ApiOperation({
     summary: 'Request password reset',
-    description: 'Send password reset link to the provided email address.',
+    description:
+      'Sends a 6-digit password reset code (OTP) to the provided email address.',
   })
   @ApiBody({ type: ForgotPasswordDto })
   @ApiResponse({
     status: 200,
-    description: 'Password reset email sent successfully',
+    description: 'Password reset code sent successfully',
     schema: {
       example: {
         success: true,
-        message: 'Password reset email sent',
+        message: 'Password reset code has been sent to your email',
       },
     },
-  })
-  @ApiResponse({
-    status: 404,
-    description: 'User with provided email not found',
   })
   @Post('forgot-password')
   async forgotPassword(
     @Body(ValidationPipe) forgotPasswordDto: ForgotPasswordDto,
   ) {
     return this.authService.forgotPassword(forgotPasswordDto);
+  }
+
+  /**
+   * POST /auth/verify-reset-otp
+   * Verify the password reset OTP and return a reset token
+   */
+  @ApiOperation({
+    summary: 'Verify password reset code',
+    description:
+      'Validates the 6-digit OTP sent by forgot-password and returns a short-lived reset token for resetting the password.',
+  })
+  @ApiBody({ type: VerifyResetOtpDto })
+  @ApiResponse({
+    status: 200,
+    description: 'Verification code accepted. Returns a reset token.',
+    schema: {
+      example: {
+        success: true,
+        message: 'Verification code accepted',
+        data: {
+          resetToken: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...',
+          expiresIn: 600,
+        },
+      },
+    },
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Invalid or expired verification code',
+  })
+  @Post('verify-reset-otp')
+  async verifyResetOtp(
+    @Body(ValidationPipe) verifyResetOtpDto: VerifyResetOtpDto,
+  ) {
+    return this.authService.verifyResetOtp(verifyResetOtpDto);
+  }
+
+  /**
+   * POST /auth/reset-password
+   * Set a new password using the reset token
+   */
+  @ApiOperation({
+    summary: 'Reset password',
+    description:
+      'Sets a new password using the reset token returned by verify-reset-otp.',
+  })
+  @ApiBody({ type: ResetPasswordDto })
+  @ApiResponse({
+    status: 200,
+    description: 'Password reset successfully',
+    schema: {
+      example: {
+        success: true,
+        message: 'Password has been reset successfully',
+      },
+    },
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Passwords do not match or reset token is invalid/expired',
+  })
+  @Post('reset-password')
+  async resetPassword(
+    @Body(ValidationPipe) resetPasswordDto: ResetPasswordDto,
+  ) {
+    return this.authService.resetPassword(resetPasswordDto);
   }
 
   /**
@@ -338,10 +403,17 @@ export class AuthController {
         const allowedExts = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
         const orig = file.originalname || '';
         const ext = (orig.split('.').pop() || '').toLowerCase();
-        const isImageMime = typeof file.mimetype === 'string' && file.mimetype.startsWith('image/');
+        const isImageMime =
+          typeof file.mimetype === 'string' &&
+          file.mimetype.startsWith('image/');
         if (!isImageMime || !allowedExts.includes(ext)) {
-          console.log(`DEBUG: rejected upload - name='${orig}' ext='${ext}' mimetype='${file.mimetype}'`);
-          return cb(new BadRequestException('Only image files are allowed!'), false);
+          console.log(
+            `DEBUG: rejected upload - name='${orig}' ext='${ext}' mimetype='${file.mimetype}'`,
+          );
+          return cb(
+            new BadRequestException('Only image files are allowed!'),
+            false,
+          );
         }
         cb(null, true);
       },

@@ -13,6 +13,8 @@ import {
   LoginDto,
   SignupDto,
   ForgotPasswordDto,
+  VerifyResetOtpDto,
+  ResetPasswordDto,
   VerifyEmailDto,
   ResendOtpDto,
 } from './dto';
@@ -130,7 +132,10 @@ export class AuthService {
           id: user._id,
           username: user.username,
           email: user.email,
+          fullName: user.fullName,
           profileImage: user.profileImage,
+          isActive: user.isActive,
+          role: user.isAdmin ? (user.adminRole ?? 'SUPER_ADMIN') : undefined,
         },
         accessToken,
         refreshToken,
@@ -375,7 +380,7 @@ export class AuthService {
 
   /**
    * Forgot Password
-   * Sends password reset email (mock implementation)
+   * Step 1: Sends a 6-digit OTP to the registered email.
    */
   async forgotPassword(forgotPasswordDto: ForgotPasswordDto) {
     const { email } = forgotPasswordDto;
@@ -388,29 +393,89 @@ export class AuthService {
       return {
         success: true,
         message:
-          'If this email is registered, you will receive a password reset link',
+          'If this email is registered, you will receive a password reset code',
       };
     }
 
-    // Generate a secure reset token (using JWT)
-    const resetToken = this.jwtService.sign(
-      { sub: user._id, email: user.email },
-      {
-        expiresIn: '1h',
-        secret: process.env.JWT_SECRET, // Could use a separate secret
-      },
+    // Generate 6-digit OTP valid for 10 minutes
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const otpExpiresMinutes = 10;
+
+    await this.usersService.setResetOtp(email, otp, otpExpiresMinutes);
+
+    console.log(`Password reset OTP for ${email}: ${otp}`);
+
+    await this.emailService.sendEmail(
+      email,
+      'Reset your Soul Card password',
+      `<p>We received a request to reset your password.</p>
+       <p>Your password reset code is: <strong>${otp}</strong></p>
+       <p>This code will expire in ${otpExpiresMinutes} minutes.</p>
+       <p>If you did not request a password reset, you can safely ignore this email.</p>`,
     );
-
-    // Store reset token with expiration (1 hour)
-    await this.usersService.updateResetToken(email, resetToken, 1);
-
-    console.log(`Reset token for ${email}: ${resetToken}`);
 
     return {
       success: true,
-      message: 'Password reset link has been sent to your email',
-      // Temporary - for testing only
-      resetToken,
+      message: 'Password reset code has been sent to your email',
+    };
+  }
+
+  /**
+   * Verify Reset OTP
+   * Step 2: Validates the OTP and returns a short-lived reset token.
+   */
+  async verifyResetOtp(verifyResetOtpDto: VerifyResetOtpDto) {
+    const { email, otp } = verifyResetOtpDto;
+
+    const user = await this.usersService.verifyResetOtp(email, otp);
+
+    // Issue a short-lived token for the final password reset step
+    const resetToken = this.jwtService.sign(
+      {
+        sub: user._id.toString(),
+        email: user.email,
+        purpose: 'password-reset',
+      },
+      {
+        expiresIn: '10m',
+        secret: process.env.JWT_SECRET,
+      },
+    );
+
+    // Store the token so it can be validated and used only once
+    await this.usersService.updateResetToken(email, resetToken, 10 / 60);
+
+    // The OTP has served its purpose; clear it so it cannot be reused
+    await this.usersService.clearResetOtp(email);
+
+    return {
+      success: true,
+      message: 'Verification code accepted',
+      data: {
+        resetToken,
+        expiresIn: 600, // 10 minutes in seconds
+      },
+    };
+  }
+
+  /**
+   * Reset Password
+   * Step 3: Sets a new password using the token from verifyResetOtp.
+   */
+  async resetPassword(resetPasswordDto: ResetPasswordDto) {
+    const { resetToken, newPassword, confirmNewPassword } = resetPasswordDto;
+
+    if (newPassword !== confirmNewPassword) {
+      throw new BadRequestException('Passwords do not match');
+    }
+
+    const hashedPassword = await this.hashPassword(newPassword);
+
+    await this.usersService.resetPasswordWithToken(resetToken, hashedPassword);
+
+    return {
+      success: true,
+      message: 'Password has been reset successfully',
     };
   }
 

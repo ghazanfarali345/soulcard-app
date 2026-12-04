@@ -1,4 +1,9 @@
-import { Injectable, HttpException, HttpStatus } from '@nestjs/common';
+import {
+  Injectable,
+  HttpException,
+  HttpStatus,
+  Optional,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Session, SessionStatus } from './entities/session.entity';
@@ -14,6 +19,7 @@ import {
   getEngagementMode,
 } from './engagement-mode.config';
 import { UsersService } from '../users/users.service';
+import { SoulSpace } from '../soul-space/entities/soul-space.entity';
 
 interface QuestionData {
   question: string;
@@ -21,6 +27,12 @@ interface QuestionData {
   scoring: Record<string, number>;
   aiFeedback: string;
   spiritSuggestions?: string[];
+}
+
+interface TopicContext {
+  soulSpaceName?: string;
+  vibeName?: string;
+  vibeDescription?: string;
 }
 
 const DIFFICULTY_DEFINITIONS = {
@@ -60,6 +72,9 @@ export class GameSessionService {
     private usersService: UsersService,
     @InjectModel(UserAnswer.name) private userAnswerModel: Model<UserAnswer>,
     private notificationsService: NotificationsService,
+    @Optional()
+    @InjectModel(SoulSpace.name)
+    private readonly soulSpaceModel?: Model<SoulSpace>,
   ) {}
 
   async createSessionDetails(
@@ -163,6 +178,10 @@ export class GameSessionService {
       }
 
       const mode = getEngagementMode(session.engagementMode);
+      const topicContext = await this.resolveTopicContext(
+        session.soulSpace,
+        session.vibe,
+      );
       const batches = Array.from(
         {
           length: Math.ceil(
@@ -193,6 +212,7 @@ export class GameSessionService {
                 session,
                 questionCount,
                 firstQuestionNumber,
+                topicContext,
               );
               const generatedContent =
                 await this.geminiService.generateContent(prompt);
@@ -258,13 +278,94 @@ export class GameSessionService {
     }
   }
 
+  /**
+   * Look up the selected soul space and vibe so the prompt can use the vibe's
+   * real description instead of just its name. This is what keeps questions
+   * on-subject (e.g. "Biology" rather than generic "social life").
+   */
+  private async resolveTopicContext(
+    soulSpace: string,
+    vibe: string,
+  ): Promise<TopicContext> {
+    const context: TopicContext = {
+      soulSpaceName: soulSpace,
+      vibeName: vibe,
+    };
+
+    if (!this.soulSpaceModel) {
+      return context;
+    }
+
+    const escapeRegex = (value: string) =>
+      value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const vibePattern = new RegExp(`^${escapeRegex(vibe.trim())}$`, 'i');
+
+    try {
+      const soulSpaceFilter: Record<string, any> = {
+        name: new RegExp(`^${escapeRegex(soulSpace.trim())}$`, 'i'),
+      };
+      if (Types.ObjectId.isValid(soulSpace)) {
+        soulSpaceFilter.$or = [
+          { name: soulSpaceFilter.name },
+          { _id: new Types.ObjectId(soulSpace) },
+        ];
+        delete soulSpaceFilter.name;
+      }
+
+      let soulSpaceDoc = await this.soulSpaceModel
+        .findOne(soulSpaceFilter)
+        .lean()
+        .exec();
+
+      let vibeDoc = soulSpaceDoc?.vibes?.find(
+        (v) => v.name?.trim().toLowerCase() === vibe.trim().toLowerCase(),
+      );
+
+      // The selected vibe may belong to a different soul space entry; search
+      // every soul space by vibe name before falling back to the raw name.
+      if (!vibeDoc) {
+        const candidates = await this.soulSpaceModel
+          .find({ 'vibes.name': vibePattern })
+          .lean()
+          .exec();
+        for (const candidate of candidates) {
+          const match = candidate.vibes?.find(
+            (v) => v.name?.trim().toLowerCase() === vibe.trim().toLowerCase(),
+          );
+          if (match) {
+            soulSpaceDoc = soulSpaceDoc ?? candidate;
+            vibeDoc = match;
+            break;
+          }
+        }
+      }
+
+      return {
+        soulSpaceName: soulSpaceDoc?.name || soulSpace,
+        vibeName: vibeDoc?.name || vibe,
+        vibeDescription: vibeDoc?.description?.trim() || undefined,
+      };
+    } catch {
+      // Never let a lookup failure break question generation.
+      return context;
+    }
+  }
+
   private buildPrompt(
     session: Session,
     questionCount = session.noOfQuestions,
     firstQuestionNumber = 1,
+    topicContext: TopicContext = {},
   ): string {
     const mode = getEngagementMode(session.engagementMode);
     const config = ENGAGEMENT_MODE_CONFIG[mode];
+
+    const soulSpaceName = topicContext.soulSpaceName || session.soulSpace;
+    const vibeName = topicContext.vibeName || session.vibe;
+    const vibeDescription = topicContext.vibeDescription;
+    const vibeLabel = vibeDescription
+      ? `"${vibeName}" (${vibeDescription})`
+      : `"${vibeName}"`;
 
     const scoringFormat = config.parameters
       .map((p) => `${p.name}: [X]/10`)
@@ -279,11 +380,11 @@ export class GameSessionService {
     const diffDef =
       DIFFICULTY_DEFINITIONS[difficulty] || DIFFICULTY_DEFINITIONS.SEEKER;
 
-    return `You are an expert educational content creator. Generate exactly ${questionCount} profound, thought-provoking questions for the Soul Card Game, numbered ${firstQuestionNumber} through ${firstQuestionNumber + questionCount - 1}.
+    return `You are an expert educational content creator specialising in "${vibeName}". Generate exactly ${questionCount} profound, thought-provoking questions for the Soul Card Game, numbered ${firstQuestionNumber} through ${firstQuestionNumber + questionCount - 1}.
 
 SESSION PARAMETERS:
-- Soul Space: ${session.soulSpace}
-- Vibe/Domain: ${session.vibe}
+- Soul Space (thematic lens): ${soulSpaceName}
+- Vibe/Domain (the SUBJECT MATTER): ${vibeLabel}
 - Difficulty Level: ${session.difficultyLevel} (${diffDef.goal})
 - Intellectual Depth: ${diffDef.level}
 - Target Tone: ${diffDef.description}
@@ -291,13 +392,21 @@ SESSION PARAMETERS:
 - Engagement Type: ${session.engagement}
 - Guidance Layer: ${config.guidanceLayer}
 
+TOPIC FOCUS — THIS IS THE MOST IMPORTANT REQUIREMENT:
+- The subject of every question MUST be "${vibeName}"${vibeDescription ? ` — ${vibeDescription}` : ''}.
+- Every question must use concrete concepts, terminology, examples, scenarios, or dilemmas that clearly belong to "${vibeName}".
+- The Soul Space "${soulSpaceName}" only provides the lens/perspective. It must NEVER replace, dilute, or override the subject "${vibeName}".
+- Do NOT drift into generic social-life, relationship, career, or self-help questions unless the connection to "${vibeName}" is explicit and central.
+- A reader must be able to identify the subject as "${vibeName}" from the question alone, without seeing the session settings.
+- Cover a range of sub-topics within "${vibeName}" so the full set feels comprehensive and specific.
+
 For EACH question, provide in this EXACT format:
 
 ═══════════════════════════════════════
 Q[number]:
 [THE QUESTION]
 MODEL ANSWER:
-[A comprehensive, authentic model answer demonstration depth and vulnerability aligned with ${config.guidanceLayer} style. 3-5 sentences that show real insight]
+[A comprehensive, authentic model answer demonstrating depth and vulnerability aligned with ${config.guidanceLayer} style, grounded in "${vibeName}". 3-5 sentences that show real insight]
 SCORING:
 ${scoringFormat}
 AI FEEDBACK:
@@ -310,15 +419,16 @@ QUALITY REQUIREMENTS:
 1. Each question should be:
    - Thought-provoking and open-ended
    - Appropriate for ${session.difficultyLevel} difficulty (${diffDef.level}: ${diffDef.description})
-   - Suitable for the "${session.vibe}" domain/theme
+   - Explicitly grounded in the "${vibeName}" subject${vibeDescription ? ` (${vibeDescription})` : ''}
+   - Viewed through the "${soulSpaceName}" soul space lens
    - Encouraging ${session.engagement} engagement
-   - Relevant to "${session.soulSpace}" soul space
+   - Free of generic filler that could apply to any topic
 
 2. Model answers should:
    - Demonstrate genuine reflection and ${mode} goals
    - Show personal insight balanced with practical wisdom
    - Be authentic and vulnerable, not generic
-   - Connect to the question meaningfully
+   - Connect to the question meaningfully and stay inside "${vibeName}"
 
 3. Scoring should follow these criteria for ${mode}:
    ${scoringRequirements}

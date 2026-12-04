@@ -3,6 +3,7 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { AuthModule } from '../auth/auth.module';
 import { UsersModule } from '../users/users.module';
 import { AdminAuthController } from './controllers/admin-auth.controller';
+import { AdminsController } from './controllers/admins.controller';
 import { UsersAdminController } from './controllers/users.controller';
 import { DashboardController } from './controllers/dashboard.controller';
 import { ContentController } from './controllers/content.controller';
@@ -34,6 +35,7 @@ import {
   ],
   controllers: [
     AdminAuthController,
+    AdminsController,
     UsersAdminController,
     DashboardController,
     ContentController,

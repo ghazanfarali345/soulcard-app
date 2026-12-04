@@ -38,7 +38,10 @@ export class AuthResponseDto {
       id: string;
       username: string;
       email: string;
+      fullName?: string | null;
       profileImage?: string | null;
+      isActive?: boolean;
+      role?: 'SUPER_ADMIN' | 'ADMIN' | 'SUB_ADMIN';
     };
     accessToken: string;
     refreshToken: string;

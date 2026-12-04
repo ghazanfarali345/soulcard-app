@@ -1,9 +1,11 @@
-import { Controller, Get, Query } from '@nestjs/common';
+import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { UsersService } from '../../users/users.service';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { Document } from 'mongoose';
+import { JwtGuard } from '../../auth/guards/jwt.guard';
+import { AdminGuard } from '../../auth/guards/admin.guard';
 import {
   SoulSpace,
   SoulSpaceDocument,
@@ -13,6 +15,7 @@ import { Session } from '../../game-session/entities/session.entity';
 
 @ApiTags('Admin - Dashboard')
 @Controller('admin/dashboard')
+@UseGuards(JwtGuard, AdminGuard)
 export class DashboardController {
   constructor(
     private readonly usersService: UsersService,

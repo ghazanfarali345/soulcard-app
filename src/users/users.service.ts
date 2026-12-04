@@ -1,13 +1,16 @@
 import {
   Injectable,
+  BadRequestException,
   ConflictException,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
+import * as bcrypt from 'bcryptjs';
 import { Model, Types } from 'mongoose';
-import { User, UserDocument } from './entities/user.entity';
+import { AdminRole, User, UserDocument } from './entities/user.entity';
 import { SessionResult } from '../game-session/entities/session-result.entity';
 import { CreateUserDto } from './dto/create-user.dto';
+import { CreateSubAdminDto } from '../admin/dto/create-sub-admin.dto';
 
 @Injectable()
 export class UsersService {
@@ -68,6 +71,8 @@ export class UsersService {
           password: 0,
           resetToken: 0,
           resetTokenExpiry: 0,
+          resetOtp: 0,
+          resetOtpExpiry: 0,
           results: 0,
         },
       },
@@ -294,17 +299,92 @@ export class UsersService {
     const user = await this.userModel.findOne({ resetToken });
 
     if (!user) {
-      throw new NotFoundException('Invalid reset token');
+      throw new BadRequestException('Invalid or expired reset token');
     }
 
     if (user.resetTokenExpiry && new Date() > user.resetTokenExpiry) {
       user.resetToken = null;
       user.resetTokenExpiry = null;
       await user.save();
-      throw new NotFoundException('Reset token expired');
+      throw new BadRequestException('Reset token has expired');
     }
 
     return user;
+  }
+
+  /**
+   * Store a password-reset OTP for the given email.
+   */
+  async setResetOtp(
+    email: string,
+    otp: string,
+    expiryMinutes: number = 10,
+  ): Promise<UserDocument> {
+    const user = await this.findByEmail(email);
+
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    user.resetOtp = otp;
+    user.resetOtpExpiry = new Date(Date.now() + expiryMinutes * 60000);
+    // Invalidate any previously issued reset token when a new OTP is requested.
+    user.resetToken = null;
+    user.resetTokenExpiry = null;
+
+    return user.save();
+  }
+
+  /**
+   * Verify a password-reset OTP. Throws if it is missing, wrong or expired.
+   */
+  async verifyResetOtp(email: string, otp: string): Promise<UserDocument> {
+    const user = await this.findByEmail(email);
+
+    if (!user || !user.resetOtp || !user.resetOtpExpiry) {
+      throw new BadRequestException('Invalid or expired verification code');
+    }
+
+    if (new Date() > user.resetOtpExpiry) {
+      user.resetOtp = null;
+      user.resetOtpExpiry = null;
+      await user.save();
+      throw new BadRequestException('Verification code has expired');
+    }
+
+    if (user.resetOtp !== otp) {
+      throw new BadRequestException('Invalid verification code');
+    }
+
+    return user;
+  }
+
+  /**
+   * Clear the password-reset OTP once it has been used successfully.
+   */
+  async clearResetOtp(email: string): Promise<void> {
+    await this.userModel.updateOne(
+      { email },
+      { $set: { resetOtp: null, resetOtpExpiry: null } },
+    );
+  }
+
+  /**
+   * Reset a password using a valid reset token and clear all reset state.
+   */
+  async resetPasswordWithToken(
+    resetToken: string,
+    hashedPassword: string,
+  ): Promise<UserDocument> {
+    const user = await this.verifyResetToken(resetToken);
+
+    user.password = hashedPassword;
+    user.resetToken = null;
+    user.resetTokenExpiry = null;
+    user.resetOtp = null;
+    user.resetOtpExpiry = null;
+
+    return user.save();
   }
 
   /**
@@ -428,5 +508,109 @@ export class UsersService {
     }
 
     return user.save();
+  }
+
+  /**
+   * Resolve the effective admin role.
+   * Legacy admins (isAdmin = true, adminRole = null) are treated as
+   * SUPER_ADMIN so existing installations keep full access.
+   */
+  getEffectiveAdminRole(user: {
+    isAdmin?: boolean;
+    adminRole?: AdminRole | null;
+  }): AdminRole | null {
+    if (!user?.isAdmin) return null;
+    return user.adminRole ?? 'SUPER_ADMIN';
+  }
+
+  private serializeAdmin(admin: any) {
+    return {
+      id:
+        (admin._id ?? admin.id)?.toString?.() ?? String(admin._id ?? admin.id),
+      username: admin.username,
+      email: admin.email,
+      fullName: admin.fullName ?? admin.username,
+      role: this.getEffectiveAdminRole(admin),
+      isActive: admin.isActive,
+      createdAt: admin.createdAt,
+      updatedAt: admin.updatedAt,
+    };
+  }
+
+  /**
+   * List every admin account (super admins, admins and sub admins).
+   * Password and reset-token fields are never exposed.
+   */
+  async findAllAdmins() {
+    const admins = await this.userModel
+      .find({ isAdmin: true })
+      .select(
+        '-password -resetToken -resetTokenExpiry -resetOtp -resetOtpExpiry -fcmToken -fcmTokens',
+      )
+      .sort({ createdAt: -1 })
+      .lean()
+      .exec();
+
+    return admins.map((admin) => this.serializeAdmin(admin));
+  }
+
+  /**
+   * Create a new sub admin with full access to the admin portal.
+   * Only SUPER_ADMIN and ADMIN accounts may call this (enforced by guards).
+   */
+  async createSubAdmin(dto: CreateSubAdminDto) {
+    const email = dto.email.trim().toLowerCase();
+    const username = dto.username.trim();
+
+    const existing = await this.userModel.findOne({
+      $or: [{ email }, { username }],
+    });
+
+    if (existing) {
+      if (existing.email?.toLowerCase() === email) {
+        throw new ConflictException('Email already registered');
+      }
+      throw new ConflictException('Username already taken');
+    }
+
+    const hashedPassword = await bcrypt.hash(dto.password, 10);
+
+    const admin = await this.userModel.create({
+      username,
+      email,
+      password: hashedPassword,
+      fullName: dto.fullName?.trim() || null,
+      termsAccepted: true,
+      isActive: true,
+      isAdmin: true,
+      adminRole: 'SUB_ADMIN' as AdminRole,
+    });
+
+    return this.serializeAdmin(admin);
+  }
+
+  /**
+   * Activate or deactivate a lower-level admin.
+   * Super admin accounts can never be deactivated through this endpoint.
+   */
+  async updateAdminStatus(id: string, status: 'active' | 'inactive') {
+    const admin = await this.userModel.findById(id);
+
+    if (!admin || !admin.isAdmin) {
+      throw new NotFoundException('Admin not found');
+    }
+
+    const role = this.getEffectiveAdminRole(admin);
+
+    if (role === 'SUPER_ADMIN') {
+      throw new BadRequestException(
+        'Super admin accounts cannot be activated or deactivated',
+      );
+    }
+
+    admin.isActive = status === 'active';
+    await admin.save();
+
+    return this.serializeAdmin(admin);
   }
 }

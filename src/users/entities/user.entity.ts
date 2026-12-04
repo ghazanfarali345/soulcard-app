@@ -2,6 +2,7 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument } from 'mongoose';
 
 export type UserDocument = HydratedDocument<User>;
+export type AdminRole = 'SUPER_ADMIN' | 'ADMIN' | 'SUB_ADMIN';
 
 @Schema({ timestamps: true })
 export class User {
@@ -23,11 +24,29 @@ export class User {
   @Prop({ type: Date, default: null })
   resetTokenExpiry?: Date | null;
 
+  @Prop({ type: String, default: null })
+  resetOtp?: string | null;
+
+  @Prop({ type: Date, default: null })
+  resetOtpExpiry?: Date | null;
+
   @Prop({ default: true })
   isActive: boolean;
 
   @Prop({ default: false })
   isAdmin: boolean;
+
+  /**
+   * Admin privilege level.
+   * Legacy admins (isAdmin = true, adminRole = null) are treated as
+   * SUPER_ADMIN so existing installations keep full access.
+   */
+  @Prop({
+    type: String,
+    enum: ['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'],
+    default: null,
+  })
+  adminRole?: AdminRole | null;
 
   @Prop({ type: String, default: null, sparse: true })
   fullName?: string | null;

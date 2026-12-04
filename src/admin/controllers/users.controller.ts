@@ -7,9 +7,12 @@ import {
   Body,
   Delete,
   NotFoundException,
+  UseGuards,
 } from '@nestjs/common';
 import { UsersService } from '../../users/users.service';
 import { UpdateUserStatusDto } from '../dto/update-user-status.dto';
+import { JwtGuard } from '../../auth/guards/jwt.guard';
+import { AdminGuard } from '../../auth/guards/admin.guard';
 import {
   ApiTags,
   ApiOperation,
@@ -20,6 +23,7 @@ import {
 
 @ApiTags('Admin - Users')
 @Controller('admin/users')
+@UseGuards(JwtGuard, AdminGuard)
 export class UsersAdminController {
   constructor(private readonly usersService: UsersService) {}
 

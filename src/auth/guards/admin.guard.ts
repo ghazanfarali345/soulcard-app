@@ -1,4 +1,9 @@
-import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@nestjs/common';
+import {
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+  Injectable,
+} from '@nestjs/common';
 import { UsersService } from '../../users/users.service';
 
 @Injectable()
@@ -18,6 +23,12 @@ export class AdminGuard implements CanActivate {
     if (!dbUser || !dbUser.isAdmin) {
       throw new ForbiddenException('Admin access required');
     }
+
+    if (dbUser.isActive === false) {
+      throw new ForbiddenException('Your admin account has been deactivated');
+    }
+
+    request.adminUser = dbUser;
 
     return true;
   }
