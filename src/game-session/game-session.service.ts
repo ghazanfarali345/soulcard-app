@@ -222,8 +222,11 @@ export class GameSessionService {
               );
 
               if (questions.length !== questionCount) {
+                console.error(
+                  `Question generation batch mismatch: session=${sessionId}, got=${questions.length}, expected=${questionCount}, batchStart=${firstQuestionNumber}`,
+                );
                 throw new HttpException(
-                  `AI generated ${questions.length} of ${questionCount} questions in batch starting at ${firstQuestionNumber}`,
+                  'Unable to generate questions right now. Please try again.',
                   HttpStatus.BAD_GATEWAY,
                 );
               }
@@ -272,7 +275,7 @@ export class GameSessionService {
       }
       console.error('Error in generateQuestionsFromSession:', error);
       throw new HttpException(
-        `Error generating questions: ${error.message}`,
+        'Unable to generate questions right now. Please try again.',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
