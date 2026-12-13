@@ -2,6 +2,7 @@ import {
   Injectable,
   HttpException,
   HttpStatus,
+  Logger,
   Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -35,6 +36,21 @@ interface TopicContext {
   vibeDescription?: string;
 }
 
+interface QuestionGenerationBatchFailure {
+  sessionId: string;
+  session: Session;
+  mode: EngagementMode;
+  topicContext: TopicContext;
+  firstQuestionNumber: number;
+  expectedCount: number;
+  prompt: string;
+  rawResponse: string;
+  parsedQuestions: QuestionData[];
+  durationMs: number;
+}
+
+const MAX_LOGGED_PAYLOAD_LENGTH = 20000;
+
 const DIFFICULTY_DEFINITIONS = {
   SEEKER: {
     description: 'Simple, thoughtful, easy reflection',
@@ -64,6 +80,8 @@ const QUESTION_GENERATION_MAX_CONCURRENCY = 5;
 
 @Injectable()
 export class GameSessionService {
+  private readonly logger = new Logger(GameSessionService.name);
+
   constructor(
     @InjectModel(Session.name) private sessionModel: Model<Session>,
     @InjectModel(QuestionAnswerKey.name)
@@ -214,22 +232,54 @@ export class GameSessionService {
                 firstQuestionNumber,
                 topicContext,
               );
+              const batchStartedAt = Date.now();
+
+              this.logger.log(
+                `[QuestionGeneration] batch started ${JSON.stringify({
+                  sessionId,
+                  batchStart: firstQuestionNumber,
+                  expectedCount: questionCount,
+                  promptLength: prompt.length,
+                })}`,
+              );
+
               const generatedContent =
                 await this.geminiService.generateContent(prompt);
               const questions = this.parseQuestionsWithScoring(
                 generatedContent,
                 mode,
               );
+              const durationMs = Date.now() - batchStartedAt;
 
               if (questions.length !== questionCount) {
-                console.error(
-                  `Question generation batch mismatch: session=${sessionId}, got=${questions.length}, expected=${questionCount}, batchStart=${firstQuestionNumber}`,
-                );
+                this.logQuestionGenerationMismatch({
+                  sessionId,
+                  session,
+                  mode,
+                  topicContext,
+                  firstQuestionNumber,
+                  expectedCount: questionCount,
+                  prompt,
+                  rawResponse: generatedContent,
+                  parsedQuestions: questions,
+                  durationMs,
+                });
                 throw new HttpException(
                   'Unable to generate questions right now. Please try again.',
                   HttpStatus.BAD_GATEWAY,
                 );
               }
+
+              this.logger.log(
+                `[QuestionGeneration] batch completed ${JSON.stringify({
+                  sessionId,
+                  batchStart: firstQuestionNumber,
+                  expectedCount: questionCount,
+                  receivedCount: questions.length,
+                  responseLength: generatedContent.length,
+                  durationMs,
+                })}`,
+              );
 
               return questions;
             }),
@@ -268,17 +318,108 @@ export class GameSessionService {
       session.currentTurnIndex = 0;
       await session.save();
 
+      this.logger.log(
+        `[QuestionGeneration] session completed ${JSON.stringify({
+          sessionId,
+          questionCount: simpleQuestions.length,
+          soulSpace: session.soulSpace,
+          vibe: session.vibe,
+          difficultyLevel: session.difficultyLevel,
+          engagementMode: session.engagementMode,
+        })}`,
+      );
+
       return session;
     } catch (error) {
+      const err = error as Error;
+      this.logger.error(
+        `[QuestionGeneration] session failed ${JSON.stringify({
+          sessionId,
+          error: err?.message,
+          name: err?.name,
+          status:
+            error instanceof HttpException ? error.getStatus() : undefined,
+          stack: err?.stack,
+        })}`,
+      );
       if (error instanceof HttpException) {
         throw error;
       }
-      console.error('Error in generateQuestionsFromSession:', error);
       throw new HttpException(
         'Unable to generate questions right now. Please try again.',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
+  }
+
+  /**
+   * Logs everything needed to understand why a batch produced fewer parsed
+   * questions than requested: the session configuration, the exact prompt sent
+   * to Gemini, the raw AI response, and the questions that did parse.
+   */
+  private logQuestionGenerationMismatch(
+    details: QuestionGenerationBatchFailure,
+  ): void {
+    const payload = {
+      event: 'question_generation_batch_mismatch',
+      timestamp: new Date().toISOString(),
+      durationMs: details.durationMs,
+      sessionId: details.sessionId,
+      batch: {
+        firstQuestionNumber: details.firstQuestionNumber,
+        expectedCount: details.expectedCount,
+        receivedCount: details.parsedQuestions.length,
+        missingCount: Math.max(
+          0,
+          details.expectedCount - details.parsedQuestions.length,
+        ),
+      },
+      sessionConfig: {
+        id: details.session._id?.toString(),
+        soulSpace: details.session.soulSpace,
+        vibe: details.session.vibe,
+        difficultyLevel: details.session.difficultyLevel,
+        engagementMode: details.session.engagementMode,
+        engagement: details.session.engagement,
+        noOfQuestions: details.session.noOfQuestions,
+        status: details.session.status,
+        isLive: details.session.isLive,
+      },
+      resolvedEngagementMode: details.mode,
+      topicContext: details.topicContext,
+      requestPayload: {
+        promptLength: details.prompt.length,
+        prompt: this.truncateForLog(details.prompt),
+      },
+      aiResponsePayload: {
+        contentLength: details.rawResponse.length,
+        content: this.truncateForLog(details.rawResponse),
+      },
+      parsedQuestions: details.parsedQuestions.map((question, index) => ({
+        index: index + 1,
+        questionNumber: details.firstQuestionNumber + index,
+        question: question.question,
+        modelAnswer: question.modelAnswer,
+        scoring: question.scoring,
+        aiFeedback: question.aiFeedback,
+        spiritSuggestions: question.spiritSuggestions || [],
+      })),
+    };
+
+    this.logger.error(
+      `Question generation batch mismatch: ${JSON.stringify(payload)}`,
+    );
+  }
+
+  private truncateForLog(
+    value: string | undefined,
+    maxLength = MAX_LOGGED_PAYLOAD_LENGTH,
+  ): string {
+    if (!value) return '';
+    if (value.length <= maxLength) return value;
+    return `${value.slice(0, maxLength)}... [truncated ${
+      value.length - maxLength
+    } chars]`;
   }
 
   /**
