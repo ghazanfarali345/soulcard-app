@@ -78,6 +78,12 @@ const DIFFICULTY_DEFINITIONS = {
 const QUESTION_GENERATION_BATCH_SIZE = 10;
 const QUESTION_GENERATION_MAX_CONCURRENCY = 5;
 
+// The AI does not always reproduce the separator with the exact same length,
+// so match any run of the box-drawing character rather than one fixed string.
+const QUESTION_BLOCK_SEPARATOR_PATTERN = /^\s*[═]{3,}\s*$/m;
+// Accept "Q1:", "**Q1:**", "Q1." and similar variants the model may return.
+const QUESTION_HEADER_PATTERN = /^[ \t>*_#-]*Q[ \t]*\d+[ \t]*[.:)]/i;
+
 @Injectable()
 export class GameSessionService {
   private readonly logger = new Logger(GameSessionService.name);
@@ -557,7 +563,7 @@ AI FEEDBACK:
 "[2-3 sentences of qualitative feedback on what makes this response strong, highlighting the most valuable insights]"
 SPIRIT SUGGESTIONS:
 - Provide exactly 3 short, supportive suggestions (1–2 sentences each). These are precomputed when questions are created and will be shown while the user types. Do NOT reference the user's current answer or require runtime checks. Tailor each suggestion to the question (reflective → feelings/examples/lesson; factual → reasoning/example; creative → sensory/emotional angle).
-══════════════════════════════════════
+═══════════════════════════════════════
 
 QUALITY REQUIREMENTS:
 1. Each question should be:
@@ -592,14 +598,7 @@ Generate exactly ${questionCount} questions now, numbered consecutively from ${f
     mode: EngagementMode,
   ): QuestionData[] {
     const questions: QuestionData[] = [];
-    let blocks = content.split('═══════════════════════════════════════');
-
-    if (blocks.length <= 1) {
-      blocks = content.split('Q');
-      if (blocks.length > 1) {
-        blocks = blocks.slice(1).map((b) => 'Q' + b);
-      }
-    }
+    const blocks = this.splitQuestionBlocks(content);
 
     for (const block of blocks) {
       if (!block.trim()) continue;
@@ -615,6 +614,46 @@ Generate exactly ${questionCount} questions now, numbered consecutively from ${f
     }
 
     return questions;
+  }
+
+  /**
+   * Split the AI response into individual question blocks. Question headers
+   * ("Q1:", "**Q2:**", ...) are the most reliable boundary because the model
+   * always numbers its questions even when it changes the separator length or
+   * formatting. If headers are missing, fall back to the separator line.
+   */
+  private splitQuestionBlocks(content: string): string[] {
+    const byHeader = this.splitByQuestionHeaders(content);
+    if (byHeader.length > 1) {
+      return byHeader;
+    }
+
+    const bySeparator = content
+      .split(QUESTION_BLOCK_SEPARATOR_PATTERN)
+      .map((block) => block.trim())
+      .filter((block) => block.length > 0);
+    if (bySeparator.length > 0) {
+      return bySeparator;
+    }
+
+    return content.trim() ? [content.trim()] : [];
+  }
+
+  private splitByQuestionHeaders(content: string): string[] {
+    const headerPattern = new RegExp(QUESTION_HEADER_PATTERN.source, 'gmi');
+    const headers = [...content.matchAll(headerPattern)];
+    if (headers.length < 2) {
+      return [];
+    }
+
+    return headers.map((match, index) => {
+      const start = match.index ?? 0;
+      const end =
+        index + 1 < headers.length
+          ? (headers[index + 1].index ?? content.length)
+          : content.length;
+      return content.slice(start, end);
+    });
   }
 
   private parseQuestionBlock(
@@ -635,7 +674,7 @@ Generate exactly ${questionCount} questions now, numbered consecutively from ${f
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
 
-      if (line.startsWith('Q') && !currentSection) {
+      if (QUESTION_HEADER_PATTERN.test(line)) {
         currentSection = 'question_header';
         continue;
       }
@@ -668,11 +707,7 @@ Generate exactly ${questionCount} questions now, numbered consecutively from ${f
         continue;
       }
 
-      if (
-        currentSection === 'question_header' &&
-        line &&
-        !line.startsWith('Q')
-      ) {
+      if (currentSection === 'question_header' && line) {
         question = line;
         currentSection = 'question';
       } else if (currentSection === 'question' && line && line.length > 0) {

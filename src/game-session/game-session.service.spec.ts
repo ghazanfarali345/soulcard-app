@@ -133,9 +133,7 @@ describe('GameSessionService', () => {
     await service.generateQuestionsFromSession('session-1');
 
     expect(generateContent).toHaveBeenCalledTimes(2);
-    expect(generateContent.mock.calls[0][0]).toContain(
-      'numbered 1 through 10',
-    );
+    expect(generateContent.mock.calls[0][0]).toContain('numbered 1 through 10');
     expect(generateContent.mock.calls[1][0]).toContain(
       'numbered 11 through 12',
     );
@@ -233,6 +231,111 @@ describe('GameSessionService', () => {
         modelAnswer: 'To learn more about your inner world',
       },
     ]);
+  });
+
+  it('splits question blocks even when the AI changes the separator length', () => {
+    const service = new GameSessionService(
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+
+    const buildResponse = (
+      separator: string,
+      header: (n: number) => string = (n) => `Q${n}:`,
+    ) =>
+      Array.from({ length: 5 }, (_, index) => {
+        const n = index + 1;
+        return [
+          separator,
+          header(n),
+          `Question ${n} text?`,
+          'MODEL ANSWER:',
+          `Model answer ${n}.`,
+          'SCORING:',
+          'Reflective: 9/10 | Coherence: 9/10 | Authenticity: 9/10 | Openness: 9/10',
+          'AI FEEDBACK:',
+          `"Feedback ${n}."`,
+          'SPIRIT SUGGESTIONS:',
+          `- Suggestion ${n}a`,
+          `- Suggestion ${n}b`,
+          `- Suggestion ${n}c`,
+        ]
+          .filter((line) => line.length > 0)
+          .join('\n');
+      }).join('\n\n');
+
+    const parse = (content: string) =>
+      (service as any).parseQuestionsWithScoring(content, 'Reflective');
+
+    for (const separator of ['═'.repeat(39), '═'.repeat(38), '═'.repeat(40)]) {
+      const questions = parse(buildResponse(separator));
+      expect(questions).toHaveLength(5);
+      expect(questions[1].question).toBe('Question 2 text?');
+      expect(questions[1].modelAnswer).toBe('Model answer 2.');
+      expect(questions[1].aiFeedback).toBe('Feedback 2.');
+      expect(questions[1].spiritSuggestions).toEqual([
+        'Suggestion 2a',
+        'Suggestion 2b',
+        'Suggestion 2c',
+      ]);
+    }
+
+    // Markdown headers without any separator line should split too.
+    const markdown = parse(buildResponse('', (n) => `**Q${n}:**`));
+    expect(markdown).toHaveLength(5);
+    expect(markdown[4].question).toBe('Question 5 text?');
+    expect(markdown[4].modelAnswer).toBe('Model answer 5.');
+  });
+
+  it('parses the exact response that previously failed on the server', () => {
+    const service = new GameSessionService(
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+    const separator = '═'.repeat(39);
+    const response = Array.from({ length: 5 }, (_, index) => {
+      const n = index + 1;
+      return [
+        separator,
+        `Q${n}:`,
+        `Question ${n}?`,
+        'MODEL ANSWER:',
+        `Answer ${n}.`,
+        'SCORING:',
+        'Reflective: 9/10 | Coherence: 9/10 | Authenticity: 9/10 | Openness: 9/10',
+        'AI FEEDBACK:',
+        `"Feedback ${n}."`,
+        'SPIRIT SUGGESTIONS:',
+        `- Tip ${n}a`,
+        `- Tip ${n}b`,
+        `- Tip ${n}c`,
+      ].join('\n');
+    }).join('\n');
+
+    const questions = (service as any).parseQuestionsWithScoring(
+      response,
+      'Reflective',
+    );
+
+    expect(questions).toHaveLength(5);
+    expect(questions.map((q: any) => q.question)).toEqual([
+      'Question 1?',
+      'Question 2?',
+      'Question 3?',
+      'Question 4?',
+      'Question 5?',
+    ]);
+    expect(
+      questions.every((q: any) => q.modelAnswer.split(' ').length <= 2),
+    ).toBe(true);
   });
 
   it('ends the session and notifies everyone when a non-host participant ends it', async () => {
